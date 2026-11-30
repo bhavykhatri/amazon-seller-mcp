@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SpApiClient } from "../spapi/client.js";
 import { jsonResult, errorResult } from "./shared.js";
+import { offerState, MISSING_OFFER_HINT } from "./offerHealth.js";
 
 export function registerListingTools(server: McpServer, client: SpApiClient): void {
   server.registerTool(
@@ -27,7 +28,15 @@ export function registerListingTools(server: McpServer, client: SpApiClient): vo
           pageToken = result.pagination?.nextToken;
           if (!pageToken) break;
         }
-        return jsonResult({ count: items.length, items });
+        const missingOffers = items
+          .filter((i) => offerState(i as Parameters<typeof offerState>[0]) === "missing")
+          .map((i) => (i as { sku?: string }).sku);
+        return jsonResult({
+          count: items.length,
+          missingOfferCount: missingOffers.length,
+          ...(missingOffers.length ? { missingOffers, missingOfferHint: MISSING_OFFER_HINT } : {}),
+          items,
+        });
       } catch (err) {
         return errorResult(err);
       }
@@ -50,7 +59,31 @@ export function registerListingTools(server: McpServer, client: SpApiClient): vo
     },
     async ({ sku, includedData }) => {
       try {
-        return jsonResult(await client.getListingItem(sku, includedData));
+        const item = (await client.getListingItem(sku, includedData)) as Record<string, unknown>;
+        const state = offerState(item as Parameters<typeof offerState>[0]);
+        return jsonResult({
+          offerHealth: state === "missing" ? { state, hint: MISSING_OFFER_HINT } : { state },
+          ...item,
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "resend_offer",
+    {
+      title: "Re-send a listing's offer",
+      description:
+        "Fixes 'Missing Offer' (product exists but no price/not buyable). Re-sends the SKU's stored offer " +
+        "(price, quantity, condition, shipping template) as a PATCH. Changes nothing else. The price usually " +
+        "appears within ~10 minutes; confirm with get_listing (offerHealth.state === 'ok').",
+      inputSchema: { sku: z.string().describe("The seller SKU (a variation child, not the parent).") },
+    },
+    async ({ sku }) => {
+      try {
+        return jsonResult(await client.resendOffer(sku));
       } catch (err) {
         return errorResult(err);
       }
@@ -73,9 +106,23 @@ export function registerListingTools(server: McpServer, client: SpApiClient): vo
     },
     async ({ sku, productType, attributes, requirements }) => {
       try {
-        return jsonResult(
-          await client.putListingItem(sku, productType, attributes as Record<string, unknown>, requirements ?? "LISTING")
+        const result = await client.putListingItem(
+          sku,
+          productType,
+          attributes as Record<string, unknown>,
+          requirements ?? "LISTING"
         );
+        const hasOffer = !!(attributes as Record<string, unknown>).purchasable_offer;
+        return jsonResult({
+          ...(result as object),
+          ...(hasOffer
+            ? {
+                nextStep:
+                  "New SKUs: re-check with get_listing in ~15 minutes. If offerHealth.state is 'missing' " +
+                  "(Seller Central: 'Missing Offer'), run resend_offer for this SKU.",
+              }
+            : {}),
+        });
       } catch (err) {
         return errorResult(err);
       }
