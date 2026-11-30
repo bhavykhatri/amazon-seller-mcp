@@ -21,20 +21,29 @@ Tools exposed by this server:
 | Tool | Description |
 |---|---|
 | `get_seller_profile` | Seller marketplace participations (store name, marketplace, currency). |
-| `list_listings` | Real-time list of catalogued SKUs (`searchListingsItems`). |
-| `get_listing` | Full details for one SKU (summaries, offers, issues, attributes). |
+| `list_listings` | Real-time list of catalogued SKUs (`searchListingsItems`). Flags variants with a **Missing Offer** (`missingOffers`). |
+| `get_listing` | Full details for one SKU (summaries, offers, issues, attributes) plus `offerHealth` (`ok` / `missing` / `n/a`). |
+| `resend_offer` | Re-sends a SKU's stored offer (price, quantity, condition, shipping) to fix **Missing Offer**. |
 | `upsert_listing` | Create or update a listing (`PUT` a product type + attributes). |
 | `update_price` | Set selling price (and optional MRP) for a SKU. |
 | `set_quantity` | Set fulfillment quantity for a SKU. |
 | `delete_listing` | Delete a listing (destructive — requires `confirm: true`). |
 | `get_product_type_definition` | Fetch a product type schema (required attributes + enums). |
-| `get_orders` | List orders (default: last 30 days). |
-| `get_order_items` | Line items for a specific order. |
+| `get_orders` | Search orders (Orders API **v2026-01-01**; default: last 30 days, with status + order total). |
+| `get_order_items` | One order with its line items (Orders API v2026-01-01 `getOrder`). |
 | `request_report` | Create a report request (returns a reportId). |
 | `get_report` | Poll a report's processing status. |
 | `download_report` | Download + decompress a report document. |
 | `submit_feed` | Submit a feed (create doc → upload → create feed) for bulk operations. |
 | `get_feed` | Poll a feed's processing status. |
+
+### "Missing Offer" on new listings
+
+For brand-new ASINs, Amazon sometimes creates the product but silently skips the offer: Seller Central
+shows **Missing Offer**, the listing has no price and isn't buyable, and the API reports no issue.
+`get_listing` reports this as `offerHealth.state: "missing"` and `list_listings` lists such SKUs under
+`missingOffers`. Run `resend_offer` for each one; the price normally appears within ~10 minutes.
+Deleting and recreating the listing does not help.
 
 ## Requirements
 

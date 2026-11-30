@@ -13,6 +13,44 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const MAX_RETRIES = 3;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Listing attributes that make up a merchant offer. */
+export const OFFER_ATTRIBUTES = [
+  "condition_type",
+  "purchasable_offer",
+  "fulfillment_availability",
+  "merchant_shipping_group",
+] as const;
+
+export interface SearchOrdersParams {
+  createdAfter?: string;
+  createdBefore?: string;
+  lastUpdatedAfter?: string;
+  lastUpdatedBefore?: string;
+  /** v2026 statuses (UNSHIPPED, ...) or legacy v0 names (Unshipped, Canceled, ...). */
+  statuses?: string[];
+  fulfilledBy?: ("MERCHANT" | "AMAZON")[];
+  maxResults?: number;
+  paginationToken?: string;
+  includedData?: string[];
+}
+
+const ORDER_STATUS_V0_TO_V2026: Record<string, string> = {
+  pendingavailability: "PENDING_AVAILABILITY",
+  pending: "PENDING",
+  unshipped: "UNSHIPPED",
+  partiallyshipped: "PARTIALLY_SHIPPED",
+  shipped: "SHIPPED",
+  canceled: "CANCELLED",
+  cancelled: "CANCELLED",
+  unfulfillable: "UNFULFILLABLE",
+};
+
+/** Maps v0 order status names (e.g. "PartiallyShipped", "Canceled") to v2026-01-01 values. */
+export function normalizeOrderStatus(status: string): string {
+  const key = status.replace(/[\s_-]/g, "").toLowerCase();
+  return ORDER_STATUS_V0_TO_V2026[key] ?? status.toUpperCase();
+}
+
 export class SpApiClient {
   private tokenCache: TokenCache | null = null;
   // Coalesces concurrent token refreshes into a single in-flight request.
@@ -122,7 +160,7 @@ export class SpApiClient {
     return this.request("GET", `/listings/2021-08-01/items/${encodeURIComponent(sellerId)}`, {
       query: {
         marketplaceIds: this.config.marketplaceId,
-        includedData: "summaries,offers,fulfillmentAvailability",
+        includedData: "summaries,offers,fulfillmentAvailability,relationships",
         pageSize: "20",
         pageToken,
       },
@@ -166,32 +204,63 @@ export class SpApiClient {
     });
   }
 
-  // --- Orders API (v0) ---
-  getOrders(params: {
-    createdAfter?: string;
-    lastUpdatedAfter?: string;
-    orderStatuses?: string[];
-    maxResults?: number;
-    nextToken?: string;
-  } = {}): Promise<unknown> {
-    const query: Record<string, string | undefined> = {
-      MarketplaceIds: this.config.marketplaceId,
-      MaxResultsPerPage: params.maxResults ? String(params.maxResults) : undefined,
-      NextToken: params.nextToken,
+  /**
+   * Re-sends a listing's offer (price, quantity, condition, shipping template) as a PATCH,
+   * using the offer attributes already stored on the listing. Fixes "Missing Offer": for
+   * brand-new ASINs Amazon sometimes creates the product but silently skips the offer.
+   */
+  async resendOffer(sku: string): Promise<unknown> {
+    const item = (await this.getListingItem(sku, "attributes,productTypes")) as {
+      attributes?: Record<string, unknown[]>;
+      productTypes?: { productType: string }[];
+      summaries?: { productType?: string }[];
     };
-    if (params.nextToken) {
-      // NextToken is exclusive of the other filters.
-    } else if (params.lastUpdatedAfter) {
-      query.LastUpdatedAfter = params.lastUpdatedAfter;
-    } else {
-      query.CreatedAfter = params.createdAfter ?? new Date(Date.now() - 30 * 864e5).toISOString();
+    const attrs = item.attributes ?? {};
+    if (!attrs.purchasable_offer) {
+      throw new Error(
+        `SKU ${sku} has no purchasable_offer attribute to re-send (parent SKUs have no offer). ` +
+          "Set a price first with update_price or upsert_listing."
+      );
     }
-    if (params.orderStatuses?.length) query.OrderStatuses = params.orderStatuses.join(",");
-    return this.request("GET", "/orders/v0/orders", { query });
+    const productType = item.productTypes?.[0]?.productType ?? item.summaries?.[0]?.productType;
+    if (!productType) throw new Error(`Could not determine productType for SKU ${sku}.`);
+    const patches = OFFER_ATTRIBUTES.filter((k) => attrs[k]).map((k) => ({
+      op: "replace",
+      path: `/attributes/${k}`,
+      value: attrs[k],
+    }));
+    return this.patchListingItem(sku, productType, patches);
   }
 
-  getOrderItems(orderId: string): Promise<unknown> {
-    return this.request("GET", `/orders/v0/orders/${encodeURIComponent(orderId)}/orderItems`);
+  // --- Orders API (v2026-01-01) ---
+  // Replaces Orders v0 (getOrders/getOrderItems), which Amazon removes on 2027-03-27.
+  searchOrders(params: SearchOrdersParams = {}): Promise<unknown> {
+    const query: Record<string, string | undefined> = {
+      marketplaceIds: this.config.marketplaceId,
+      maxResultsPerPage: params.maxResults ? String(params.maxResults) : undefined,
+      paginationToken: params.paginationToken,
+      includedData: params.includedData?.length ? params.includedData.join(",") : undefined,
+      fulfillmentStatuses: params.statuses?.length
+        ? params.statuses.map(normalizeOrderStatus).join(",")
+        : undefined,
+      fulfilledBy: params.fulfilledBy?.length ? params.fulfilledBy.join(",") : undefined,
+    };
+    // Exactly one of createdAfter / lastUpdatedAfter may be set.
+    if (params.lastUpdatedAfter) {
+      query.lastUpdatedAfter = params.lastUpdatedAfter;
+      query.lastUpdatedBefore = params.lastUpdatedBefore;
+    } else {
+      query.createdAfter = params.createdAfter ?? new Date(Date.now() - 30 * 864e5).toISOString();
+      query.createdBefore = params.createdBefore;
+    }
+    return this.request("GET", "/orders/2026-01-01/orders", { query });
+  }
+
+  /** One order, including its line items (`order.orderItems`). */
+  getOrder(orderId: string, includedData?: string[]): Promise<unknown> {
+    return this.request("GET", `/orders/2026-01-01/orders/${encodeURIComponent(orderId)}`, {
+      query: { includedData: includedData?.length ? includedData.join(",") : undefined },
+    });
   }
 
   // --- Reports API (2021-06-30) ---
